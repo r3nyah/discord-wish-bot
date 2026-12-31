@@ -10,7 +10,7 @@ from discord.ext import commands
 from approval.handler import is_owner
 from scraping.parser import scrape_channels
 from storage.db import load_config, load_scraped_stats, save_scraped_stats
-from wrapped.embeds import build_wrapped_launcher_view, build_wrapped_pages
+from wrapped.embeds import WrappedGlobalView, build_wrapped_pages
 from wrapped.generator import generate_wrapped_gif
 
 NO_ACCESS_MSG = "You do not have permission to use this command."
@@ -201,17 +201,19 @@ class WrappedCog(commands.Cog):
 
     @wrapped_group.command(
         name="embed",
-        description="Post an interactive Server Wrapped embed with Prev/Next page buttons.",
+        description="Post a public auto-sliding Server Wrapped embed (manual trigger, Owner only).",
     )
     @app_commands.describe(
-        channel="Target channel to post the interactive Wrapped (optional, defaults to report channel)",
+        channel="Target channel to post the Wrapped embed (optional, defaults to report channel)",
         year="Wrapped year (default: 2026)",
+        auto_seconds="Seconds before auto-advancing to the next page (default: 30)",
     )
     async def wrapped_embed(
         self,
         interaction: discord.Interaction,
         channel: discord.TextChannel | None = None,
         year: str = "2026",
+        auto_seconds: int = 30,
     ) -> None:
         if not await self._require_owner(interaction):
             return
@@ -245,14 +247,16 @@ class WrappedCog(commands.Cog):
             year=year,
             guild=guild,
         )
-        cover_embed = pages[0]
-        launcher_view = build_wrapped_launcher_view(year)
+        interval = max(10, min(300, auto_seconds))
+        view = WrappedGlobalView(pages, interval_seconds=float(interval))
 
         if target_channel is not None:
             try:
-                await target_channel.send(embed=cover_embed, view=launcher_view)
+                msg = await target_channel.send(embed=pages[0], view=view)
+                view.start_auto_rotate(msg)
                 await interaction.response.send_message(
-                    f"✅ Interactive Server Wrapped {year} posted to {target_channel.mention}!",
+                    f"✅ Public Server Wrapped {year} posted to {target_channel.mention} "
+                    f"(auto-slides every {interval}s).",
                     ephemeral=True,
                 )
                 return
@@ -263,7 +267,9 @@ class WrappedCog(commands.Cog):
                 )
                 return
 
-        await interaction.response.send_message(embed=cover_embed, view=launcher_view)
+        await interaction.response.send_message(embed=pages[0], view=view)
+        msg = await interaction.original_response()
+        view.start_auto_rotate(msg)
 
 
 async def setup(bot: commands.Bot) -> None:

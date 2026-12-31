@@ -8,7 +8,6 @@ from discord.ext import commands
 from approval.handler import ApproveWishButton, RejectWishButton
 from config import DISCORD_BOT_TOKEN, GUILD_ID, OWNER_USER_ID
 from storage.db import ensure_data_dir
-from wrapped.embeds import WrappedOpenButton
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,8 +33,8 @@ class NewYearWishBot(commands.Bot):
     async def setup_hook(self) -> None:
         ensure_data_dir()
 
-        # Register persistent dynamic buttons so buttons survive restarts
-        self.add_dynamic_items(ApproveWishButton, RejectWishButton, WrappedOpenButton)
+        # Register persistent dynamic buttons so Approve/Reject survive restarts
+        self.add_dynamic_items(ApproveWishButton, RejectWishButton)
 
         for ext in INITIAL_EXTENSIONS:
             await self.load_extension(ext)

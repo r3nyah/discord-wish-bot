@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-import re
+import asyncio
+import logging
 from typing import Any
 
 import discord
 
-from storage.db import load_scraped_stats
+logger = logging.getLogger(__name__)
+
+# Track active auto-rotate background tasks keyed by Discord message ID.
+_active_rotators: dict[int, asyncio.Task[None]] = {}
 
 
 def _progress_bar(value: float, max_value: float, length: int = 8) -> str:
@@ -75,14 +79,13 @@ def build_wrapped_pages(
     cover = discord.Embed(
         title=f"🎉 Server Wrapped {year} — {server_name}",
         description=(
-            "A look back at our server's year from log analytics.\n"
-            "Click **Browse Wrapped** below to explore your own private slideshow "
-            "(each member browses independently without affecting others)!"
+            "A look back at our server's year together! ✨\n"
+            "Pages switch automatically every **30 seconds**, or use **Prev / Next** below."
         ),
         color=discord.Color.gold(),
     )
-    cover.add_field(name="Total Log Events", value=f"**{summary.get('total_events', 0):,}**", inline=True)
-    cover.add_field(name="Unique Members", value=f"**{summary.get('total_users', 0):,}**", inline=True)
+    cover.add_field(name="Total Activities", value=f"**{summary.get('total_events', 0):,}**", inline=True)
+    cover.add_field(name="Active Members", value=f"**{summary.get('total_users', 0):,}**", inline=True)
     cover.add_field(name="Deleted Messages", value=f"**{summary.get('total_deleted_messages', 0):,}**", inline=True)
     if guild and guild.icon:
         cover.set_thumbnail(url=guild.icon.url)
@@ -95,7 +98,7 @@ def build_wrapped_pages(
         for idx, u in enumerate(top_chatters, start=1):
             bar = _progress_bar(float(u["total_messages"]), max_msg)
             medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"`#{idx}`")
-            lines.append(f"{medal} <@{u['user_id']}> — **{u['total_messages']:,}** logs\n{bar}")
+            lines.append(f"{medal} <@{u['user_id']}> — **{u['total_messages']:,}** activities\n{bar}")
         chat_desc = "\n".join(lines)
     else:
         chat_desc = "No activity data recorded."
@@ -178,7 +181,7 @@ def build_wrapped_pages(
             for idx, e in enumerate(top_emojis[:10], start=1)
         ]
         snapshot.add_field(
-            name="Top Logged Emojis",
+            name="Top Emojis",
             value="\n".join(emoji_lines),
             inline=False,
         )
@@ -197,29 +200,64 @@ def build_wrapped_pages(
 
     total = len(pages)
     for i, embed in enumerate(pages, start=1):
-        embed.set_footer(text=f"Server Wrapped {year} • Page {i} / {total}")
+        embed.set_footer(text=f"Server Wrapped {year} • Page {i} / {total} • Auto-slides every 30s")
 
     return pages
 
 
-class WrappedPaginatorView(discord.ui.View):
-    """Per-user ephemeral paginator so every member browses independently."""
+class WrappedGlobalView(discord.ui.View):
+    """Shared public paginator: one click updates the embed for everyone and resets the 30s timer."""
 
-    def __init__(self, pages: list[discord.Embed], start_index: int = 0) -> None:
-        super().__init__(timeout=300)
+    def __init__(self, pages: list[discord.Embed], interval_seconds: float = 30.0) -> None:
+        super().__init__(timeout=None)
         self.pages = pages
-        self.index = max(0, min(start_index, len(pages) - 1))
+        self.index = 0
+        self.interval_seconds = interval_seconds
+        self._reset_event = asyncio.Event()
+        self.message: discord.Message | None = None
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        self.prev_button.disabled = self.index <= 0
-        self.next_button.disabled = self.index >= len(self.pages) - 1
         self.page_indicator.label = f"{self.index + 1} / {len(self.pages)}"
+
+    def start_auto_rotate(self, message: discord.Message) -> None:
+        self.message = message
+        existing = _active_rotators.pop(message.id, None)
+        if existing is not None:
+            existing.cancel()
+
+        async def _loop() -> None:
+            try:
+                while True:
+                    self._reset_event.clear()
+                    try:
+                        await asyncio.wait_for(self._reset_event.wait(), timeout=self.interval_seconds)
+                        # Timer was reset by a manual button click; restart countdown.
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+
+                    self.index = (self.index + 1) % len(self.pages)
+                    self._sync_buttons()
+                    try:
+                        await message.edit(embed=self.pages[self.index], view=self)
+                    except discord.NotFound:
+                        # Message was deleted; stop rotating.
+                        break
+                    except discord.HTTPException as exc:
+                        logger.warning("Failed to auto-rotate Wrapped embed %s: %s", message.id, exc)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                _active_rotators.pop(message.id, None)
+
+        _active_rotators[message.id] = asyncio.create_task(_loop())
 
     @discord.ui.button(label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary)
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        self.index = max(0, self.index - 1)
+        self.index = (self.index - 1) % len(self.pages)
         self._sync_buttons()
+        self._reset_event.set()
         await interaction.response.edit_message(embed=self.pages[self.index], view=self)
 
     @discord.ui.button(label="1 / 1", style=discord.ButtonStyle.secondary, disabled=True)
@@ -228,70 +266,7 @@ class WrappedPaginatorView(discord.ui.View):
 
     @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.primary)
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        self.index = min(len(self.pages) - 1, self.index + 1)
+        self.index = (self.index + 1) % len(self.pages)
         self._sync_buttons()
+        self._reset_event.set()
         await interaction.response.edit_message(embed=self.pages[self.index], view=self)
-
-
-def build_wrapped_launcher_view(year: str) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="Browse Wrapped",
-            emoji="📖",
-            style=discord.ButtonStyle.primary,
-            custom_id=f"wrapped_open:{year}",
-        )
-    )
-    return view
-
-
-class WrappedOpenButton(
-    discord.ui.DynamicItem[discord.ui.Button],
-    template=r"wrapped_open:(?P<year>[A-Za-z0-9_-]+)",
-):
-    def __init__(self, year: str) -> None:
-        super().__init__(
-            discord.ui.Button(
-                label="Browse Wrapped",
-                emoji="📖",
-                style=discord.ButtonStyle.primary,
-                custom_id=f"wrapped_open:{year}",
-            )
-        )
-        self.year = year
-
-    @classmethod
-    async def from_custom_id(
-        cls,
-        interaction: discord.Interaction,
-        item: discord.ui.Button,
-        match: re.Match[str],
-    ) -> WrappedOpenButton:
-        return cls(match.group("year"))
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        stats = load_scraped_stats()
-        if not stats or not stats.get("summary"):
-            await interaction.response.send_message(
-                "No scraped data is available right now.",
-                ephemeral=True,
-            )
-            return
-
-        guild = interaction.guild
-        server_name = guild.name if guild else "Our Discord Server"
-        pages = build_wrapped_pages(
-            stats,
-            server_name=server_name,
-            year=self.year,
-            guild=guild,
-        )
-        # Start on page 2 (index 1) so clicking "Browse Wrapped" shows content immediately.
-        start_idx = 1 if len(pages) > 1 else 0
-        view = WrappedPaginatorView(pages, start_index=start_idx)
-        await interaction.response.send_message(
-            embed=pages[start_idx],
-            view=view,
-            ephemeral=True,
-        )
