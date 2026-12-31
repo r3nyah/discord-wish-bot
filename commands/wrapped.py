@@ -10,6 +10,7 @@ from discord.ext import commands
 from approval.handler import is_owner
 from scraping.parser import scrape_channels
 from storage.db import load_config, load_scraped_stats, save_scraped_stats
+from wrapped.embeds import build_wrapped_launcher_view, build_wrapped_pages
 from wrapped.generator import generate_wrapped_gif
 
 NO_ACCESS_MSG = "You do not have permission to use this command."
@@ -197,6 +198,72 @@ class WrappedCog(commands.Cog):
             file=file,
             ephemeral=True,
         )
+
+    @wrapped_group.command(
+        name="embed",
+        description="Post an interactive Server Wrapped embed with Prev/Next page buttons.",
+    )
+    @app_commands.describe(
+        channel="Target channel to post the interactive Wrapped (optional, defaults to report channel)",
+        year="Wrapped year (default: 2026)",
+    )
+    async def wrapped_embed(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | None = None,
+        year: str = "2026",
+    ) -> None:
+        if not await self._require_owner(interaction):
+            return
+
+        stats = load_scraped_stats()
+        if not stats or not stats.get("summary"):
+            await interaction.response.send_message(
+                "No scraped data found yet. Run `/scrape run` first.",
+                ephemeral=True,
+            )
+            return
+
+        cfg = load_config()
+        target_channel: discord.abc.Messageable | None = channel
+        if target_channel is None and cfg.get("report_channel_id"):
+            ch_id = int(cfg["report_channel_id"])
+            fetched = self.bot.get_channel(ch_id)
+            if fetched is None:
+                try:
+                    fetched = await self.bot.fetch_channel(ch_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    fetched = None
+            if isinstance(fetched, discord.abc.Messageable):
+                target_channel = fetched
+
+        guild = interaction.guild
+        server_name = guild.name if guild else "Our Discord Server"
+        pages = build_wrapped_pages(
+            stats,
+            server_name=server_name,
+            year=year,
+            guild=guild,
+        )
+        cover_embed = pages[0]
+        launcher_view = build_wrapped_launcher_view(year)
+
+        if target_channel is not None:
+            try:
+                await target_channel.send(embed=cover_embed, view=launcher_view)
+                await interaction.response.send_message(
+                    f"✅ Interactive Server Wrapped {year} posted to {target_channel.mention}!",
+                    ephemeral=True,
+                )
+                return
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                await interaction.response.send_message(
+                    f"Failed to post to the target channel ({exc}).",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.send_message(embed=cover_embed, view=launcher_view)
 
 
 async def setup(bot: commands.Bot) -> None:
